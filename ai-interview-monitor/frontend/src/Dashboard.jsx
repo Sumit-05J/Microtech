@@ -1,298 +1,232 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { socket } from './socket';
 import { setupDetectors, setupFaceDetection } from './detectors';
+import { setupVisionMonitoring } from './advancedDetectors';
+import { startMultipleFaceDetection } from './face'; // NEW: MediaPipe integration
+
+export function ToastAlerts({ latestEvent }) {
+  const [toasts, setToasts] = useState([]);
+  const lastEventId = useRef(null);
+
+  useEffect(() => {
+    if (!latestEvent || latestEvent.id === lastEventId.current) return;
+    lastEventId.current = latestEvent.id; 
+    const toastId = Date.now();
+    setToasts(prev => [...prev, { _toastId: toastId, ...latestEvent }]);
+    const timer = setTimeout(() => setToasts(prev => prev.filter(t => t._toastId !== toastId)), 4000);
+    return () => clearTimeout(timer);
+  }, [latestEvent]);
+
+  if (toasts.length === 0) return null;
+
+  return (
+    <div className="fixed top-6 right-6 z-[100] flex flex-col gap-3 pointer-events-none">
+      {toasts.map(toast => (
+        <div key={toast._toastId} className="animate-slide-in flex items-center gap-3 bg-slate-900/90 backdrop-blur-md border border-rose-500/50 text-rose-200 px-5 py-3 rounded-xl shadow-2xl">
+          <span className="text-xl">⚠️</span>
+          <div className="flex flex-col">
+            <span className="font-bold text-sm text-white capitalize">{toast.type.replace(/_/g, ' ')}</span>
+            <span className="text-xs text-rose-400">At {toast.time}</span>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export default function Dashboard() {
-  // --- STATE & LOGIC (UNCHANGED) ---
-  const [sessionState, setSessionState] = useState({
-    score: 100,
-    riskLevel: 'LOW',
-    events: [],
-    elapsed: 0,
-    riskHistory: []
-  });
+  const [sessionState, setSessionState] = useState({ score: 100, cheatProbability: 0, events: [], elapsed: 0, riskHistory: [] });
   const [isConnected, setIsConnected] = useState(false);
   const [isWebcamActive, setIsWebcamActive] = useState(false);
-  const [isFlashing, setIsFlashing] = useState(false); // NEW: Flash effect state
+  const [isFlashing, setIsFlashing] = useState(false);
+  const [selectedSnapshot, setSelectedSnapshot] = useState(null);
+  const [showReport, setShowReport] = useState(false);
+  const [faceStatus, setFaceStatus] = useState('⏳ Waiting...');
+  const [lastEventTimes, setLastEventTimes] = useState({});
   
   const videoRef = useRef(null);
-  const cleanupDetectorsRef = useRef(null);
-  const cleanupFaceRef = useRef(null);
+  const canvasRef = useRef(null);
+  const cleanupRefs = useRef({ basic: null, face: null, vision: null, multiFace: null });
   const prevEventsLength = useRef(0);
 
-  // Hook 1: Sockets & Detectors
+  const captureSnapshot = () => {
+    try {
+      if (!videoRef.current || !canvasRef.current || !isWebcamActive) return null;
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      canvas.width = video.videoWidth || 320;
+      canvas.height = video.videoHeight || 240;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/jpeg', 0.5);
+    } catch (err) {
+      return null;
+    }
+  };
+
+  const handleSuspiciousEvent = (eventData) => {
+    const now = Date.now();
+    // Normalize event types to UPPER_SNAKE_CASE for consistency
+    const eventType = eventData.type.toUpperCase().replace(/ /g, '_').replace(/[\(\)]/g, '');
+    
+    // Frontend cooldown: 5 seconds per event type
+    if (lastEventTimes[eventType] && (now - lastEventTimes[eventType] < 5000)) {
+      return;
+    }
+    
+    // Update cooldown state
+    setLastEventTimes(prev => ({ ...prev, [eventType]: now }));
+    
+    // Wait slightly for webcam frame if needed
+    setTimeout(() => {
+      const snapshot = captureSnapshot();
+      socket.emit('sus_event', { ...eventData, type: eventType, snapshot });
+    }, 100);
+  };
+
   useEffect(() => {
     socket.connect();
-
     const onConnect = () => {
       setIsConnected(true);
       socket.emit('reset');
       setTimeout(() => {
-        cleanupDetectorsRef.current = setupDetectors((event) => {
-          socket.emit('sus_event', event);
-        });
+        cleanupRefs.current.basic = setupDetectors(handleSuspiciousEvent);
       }, 2000);
     };
 
-    const onDisconnect = () => setIsConnected(false);
-    const onStateUpdate = (newState) => setSessionState(newState);
-
     socket.on('connect', onConnect);
-    socket.on('disconnect', onDisconnect);
-    socket.on('state_update', onStateUpdate);
+    socket.on('disconnect', () => setIsConnected(false));
+    socket.on('state_update', (newState) => setSessionState(newState));
 
     return () => {
-      socket.off('connect', onConnect);
-      socket.off('disconnect', onDisconnect);
-      socket.off('state_update', onStateUpdate);
       socket.disconnect();
-      if (cleanupDetectorsRef.current) cleanupDetectorsRef.current();
+      Object.values(cleanupRefs.current).forEach(cleanup => cleanup && cleanup());
     };
-  }, []);
+  }, [isWebcamActive]);
 
-  // Hook 2: Trigger Camera Flash on New Event
-  useEffect(() => {
-    if (sessionState.events.length > prevEventsLength.current) {
-      setIsFlashing(true);
-      setTimeout(() => setIsFlashing(false), 400); // Remove flash after 400ms
-    }
-    prevEventsLength.current = sessionState.events.length;
-  }, [sessionState.events]);
-
-  // Hook 3: Webcam Setup
   const toggleWebcam = useCallback(async () => {
     if (isWebcamActive) {
-      const stream = videoRef.current?.srcObject;
-      if (stream) stream.getTracks().forEach(track => track.stop());
+      if (videoRef.current?.srcObject) videoRef.current.srcObject.getTracks().forEach(t => t.stop());
       if (videoRef.current) videoRef.current.srcObject = null;
       setIsWebcamActive(false);
-      if (cleanupFaceRef.current) cleanupFaceRef.current();
+      setFaceStatus('❌ Camera Offline');
+      if (cleanupRefs.current.face) cleanupRefs.current.face();
+      if (cleanupRefs.current.vision) cleanupRefs.current.vision();
+      if (cleanupRefs.current.multiFace) cleanupRefs.current.multiFace();
     } else {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           setIsWebcamActive(true);
-          cleanupFaceRef.current = setupFaceDetection(videoRef.current, (event) => {
-             socket.emit('sus_event', event);
-          });
+          setFaceStatus('✅ Face Detected');
+          
+          // Start all vision detectors
+          cleanupRefs.current.face = setupFaceDetection(videoRef.current, handleSuspiciousEvent);
+          cleanupRefs.current.vision = setupVisionMonitoring(videoRef.current, handleSuspiciousEvent, setFaceStatus);
+          cleanupRefs.current.multiFace = startMultipleFaceDetection(videoRef.current, handleSuspiciousEvent); // MediaPipe
         }
       } catch (err) {
-        console.error("Webcam access denied", err);
-        alert("Webcam access is required for monitoring.");
+        alert("Webcam access required.");
       }
     }
   }, [isWebcamActive]);
 
   useEffect(() => {
-    return () => {
-      if (cleanupFaceRef.current) cleanupFaceRef.current();
-      const stream = videoRef.current?.srcObject;
-      if (stream) stream.getTracks().forEach(track => track.stop());
-    };
-  }, []);
+    if (sessionState.events.length > prevEventsLength.current) {
+      setIsFlashing(true);
+      setTimeout(() => setIsFlashing(false), 400);
+    }
+    prevEventsLength.current = sessionState.events.length;
+  }, [sessionState.events]);
 
-  // --- UI HELPERS ---
-  const formatTime = (seconds) => {
-    const m = Math.floor(seconds / 60).toString().padStart(2, '0');
-    const s = (seconds % 60).toString().padStart(2, '0');
-    return `${m}:${s}`;
-  };
-
-  const getRiskColor = (level, type = 'text') => {
-    if (level === 'HIGH') return type === 'text' ? 'text-rose-500' : 'bg-rose-500';
-    if (level === 'MEDIUM') return type === 'text' ? 'text-amber-500' : 'bg-amber-500';
-    return type === 'text' ? 'text-emerald-500' : 'bg-emerald-500';
-  };
-
-  const getEventIcon = (type) => {
-    if (type.toLowerCase().includes('tab')) return '🖥️';
-    if (type.toLowerCase().includes('face')) return '👤';
-    return '⏱️';
-  };
-
-  // --- SVG GRAPH GENERATORS ---
-  const getGraphCoordinates = () => {
+  const formatTime = (s) => `${Math.floor(s / 60).toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
+  
+  const getGraphCoords = () => {
     const history = sessionState.riskHistory;
     if (history.length === 0) return [];
-    const width = 400;
-    const height = 100;
-    const step = width / (Math.max(history.length - 1, 1));
-    return history.map((score, index) => ({
-      x: index * step,
-      y: height - (score / 100) * height
-    }));
+    const step = 400 / Math.max(history.length - 1, 1);
+    return history.map((score, i) => ({ x: i * step, y: 100 - (score / 100) * 100 }));
   };
-
-  const coords = getGraphCoordinates();
-  const linePath = coords.length > 0 
-    ? coords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x} ${c.y}`).join(" ") 
-    : "";
-  
-  // Create a closed path for the gradient fill below the line
-  const fillPath = coords.length > 0
-    ? `${linePath} L 400 100 L 0 100 Z`
-    : "";
+  const coords = getGraphCoords();
+  const linePath = coords.length > 0 ? coords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x} ${c.y}`).join(" ") : "";
+  const fillPath = coords.length > 0 ? `${linePath} L 400 100 L 0 100 Z` : "";
 
   return (
-    <div className="min-h-screen text-slate-200 p-4 md:p-8 font-sans selection:bg-blue-500/30">
+    <div className="min-h-screen bg-[#030712] text-slate-200 p-4 md:p-8 relative">
+      <ToastAlerts latestEvent={sessionState.events[0]} />
+      <canvas ref={canvasRef} className="hidden" />
+
       <div className="max-w-7xl mx-auto space-y-6">
-        
-        {/* HEADER */}
-        <header className="flex flex-col md:flex-row justify-between items-start md:items-center pb-6 border-b border-white/10">
-          <div>
-            <div className="flex items-center gap-3">
-              <div className="relative flex h-3 w-3">
+        <header className="flex justify-between items-center pb-6 border-b border-white/10">
+          <div className="flex items-center gap-3">
+             <div className="relative flex h-3 w-3">
                 {isConnected && <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>}
                 <span className={`relative inline-flex rounded-full h-3 w-3 ${isConnected ? 'bg-emerald-500' : 'bg-rose-500'}`}></span>
               </div>
-              <h1 className="text-2xl md:text-3xl font-bold tracking-tight bg-gradient-to-r from-white to-slate-400 bg-clip-text text-transparent">
-                Interview Monitor Pro
-              </h1>
-            </div>
-            <p className="text-slate-400 text-sm mt-1 ml-6">AI-Powered Integrity Analysis</p>
+            <h1 className="text-3xl font-bold bg-gradient-to-r from-blue-400 to-emerald-400 bg-clip-text text-transparent">AI Proctor Core</h1>
           </div>
-          <div className="mt-4 md:mt-0 flex items-center gap-4 bg-white/5 px-4 py-2 rounded-full border border-white/5 backdrop-blur-sm">
-            <span className="text-slate-400 text-sm font-medium">Session Timer:</span>
-            <span className="text-xl font-mono text-white tracking-wider">{formatTime(sessionState.elapsed)}</span>
+          <div className="flex gap-4 items-center">
+            <span className="text-xl font-mono">{formatTime(sessionState.elapsed)}</span>
+            <button onClick={() => setShowReport(true)} className="bg-rose-600 hover:bg-rose-700 text-white px-4 py-2 rounded-lg font-bold transition-colors">
+              End Session & Report
+            </button>
           </div>
         </header>
 
-        {/* HIGH RISK ALERT BANNER */}
-        {sessionState.score < 50 && (
-          <div className="bg-rose-500/10 border border-rose-500/30 p-4 rounded-xl flex items-center gap-4 animate-pulse shadow-[0_0_20px_rgba(244,63,94,0.1)]">
-            <span className="text-2xl">⚠️</span>
-            <div>
-              <h3 className="text-rose-400 font-bold text-lg">High Risk Behavior Detected</h3>
-              <p className="text-rose-400/80 text-sm">The integrity score has dropped below the acceptable threshold. Session flagged.</p>
-            </div>
-          </div>
-        )}
-
-        {/* TOP METRICS GRID */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 md:gap-6">
-          
-          {/* Integrity Score Card */}
-          <div className="bg-slate-900/50 backdrop-blur-md border border-white/5 p-6 rounded-2xl shadow-xl flex flex-col justify-between relative overflow-hidden group">
-            <div className="absolute top-0 right-0 p-4 opacity-10 group-hover:opacity-20 transition-opacity">
-              <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            </div>
-            <h2 className="text-slate-400 text-sm font-medium tracking-wide uppercase">Integrity Score</h2>
-            <div className={`text-6xl font-black mt-2 tracking-tighter ${getRiskColor(sessionState.riskLevel)} transition-colors duration-500`}>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="bg-slate-900/50 p-6 rounded-2xl border border-white/5">
+            <h2 className="text-slate-400 text-xs font-bold uppercase tracking-wider">Integrity Score</h2>
+            <div className={`text-4xl font-black mt-2 ${sessionState.score < 50 ? 'text-rose-500' : sessionState.score < 80 ? 'text-amber-500' : 'text-emerald-500'}`}>
               {sessionState.score}
             </div>
           </div>
-
-          {/* Risk Level Badge */}
-          <div className="bg-slate-900/50 backdrop-blur-md border border-white/5 p-6 rounded-2xl shadow-xl flex flex-col justify-center items-start">
-            <h2 className="text-slate-400 text-sm font-medium tracking-wide uppercase mb-4">Current Status</h2>
-            <div className={`px-4 py-2 rounded-full text-sm font-bold tracking-widest border shadow-lg ${
-              sessionState.riskLevel === 'HIGH' ? 'bg-rose-500/20 border-rose-500/50 text-rose-400 shadow-rose-500/20' :
-              sessionState.riskLevel === 'MEDIUM' ? 'bg-amber-500/20 border-amber-500/50 text-amber-400 shadow-amber-500/20' :
-              'bg-emerald-500/20 border-emerald-500/50 text-emerald-400 shadow-emerald-500/20'
-            }`}>
-              {sessionState.riskLevel} RISK
+          <div className="bg-slate-900/50 p-6 rounded-2xl border border-white/5">
+            <h2 className="text-slate-400 text-xs font-bold uppercase tracking-wider">Cheating Prob.</h2>
+            <div className={`text-4xl font-black mt-2 ${sessionState.cheatProbability > 50 ? 'text-rose-500' : 'text-blue-500'}`}>
+              {sessionState.cheatProbability}%
             </div>
           </div>
-
-          {/* Focus Progress Bar */}
-          <div className="bg-slate-900/50 backdrop-blur-md border border-white/5 p-6 rounded-2xl shadow-xl flex flex-col justify-center lg:col-span-2">
-            <div className="flex justify-between items-end mb-3">
-              <h2 className="text-slate-400 text-sm font-medium tracking-wide uppercase">Focus Retention</h2>
-              <span className="text-white font-mono">{sessionState.score}%</span>
-            </div>
-            <div className="h-3 w-full bg-slate-800 rounded-full overflow-hidden border border-white/5 shadow-inner">
-              <div 
-                className={`h-full rounded-full transition-all duration-1000 ease-out ${getRiskColor(sessionState.riskLevel, 'bg')}`}
-                style={{ width: `${sessionState.score}%` }}
-              />
-            </div>
-            <div className="flex justify-between text-xs text-slate-500 mt-2 font-medium">
-              <span>0%</span>
-              <span>Acceptable: 80%+</span>
-              <span>100%</span>
+          <div className="bg-slate-900/50 p-4 rounded-2xl border border-white/5 md:col-span-2 flex flex-col justify-center">
+            <h2 className="text-slate-400 text-xs font-bold uppercase tracking-wider mb-3">System Sensors</h2>
+            <div className="grid grid-cols-2 gap-2 text-xs font-medium">
+              <div className="flex justify-between bg-slate-950 px-3 py-1.5 rounded"><span className="text-slate-400">Browser/Tabs:</span><span className="text-emerald-400">🟢 Active</span></div>
+              <div className="flex justify-between bg-slate-950 px-3 py-1.5 rounded"><span className="text-slate-400">Inactivity:</span><span className="text-emerald-400">🟢 Active</span></div>
+              <div className="flex justify-between bg-slate-950 px-3 py-1.5 rounded"><span className="text-slate-400">Webcam:</span><span className={isWebcamActive ? 'text-emerald-400' : 'text-slate-600'}>{isWebcamActive ? '🟢 Live' : '⚪ Off'}</span></div>
+              <div className="flex justify-between bg-slate-950 px-3 py-1.5 rounded"><span className="text-slate-400">AI Vision:</span><span className={isWebcamActive ? 'text-blue-400' : 'text-slate-600'}>{isWebcamActive ? '🔵 Analyzing' : '⚪ Off'}</span></div>
             </div>
           </div>
         </div>
 
-        {/* MIDDLE SECTION: Graph & Webcams */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          
-          {/* Live Chart */}
-          <div className="bg-slate-900/50 backdrop-blur-md border border-white/5 p-6 rounded-2xl shadow-xl lg:col-span-2 flex flex-col">
-            <div className="flex justify-between items-center mb-6">
-              <h2 className="text-white font-semibold flex items-center gap-2">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
-                Real-time Focus Trend
-              </h2>
-              <span className="text-xs font-medium px-2 py-1 bg-white/5 rounded text-slate-400 border border-white/5">Last 60s</span>
-            </div>
+          <div className="bg-slate-900/50 p-6 rounded-2xl border border-white/5 lg:col-span-2 flex flex-col">
+            <h2 className="text-white font-semibold mb-6">Real-time Focus Trend</h2>
             <div className="flex-1 w-full bg-slate-950/50 rounded-xl relative overflow-hidden border border-white/5">
               <svg width="100%" height="100%" viewBox="0 0 400 100" preserveAspectRatio="none" className="absolute top-0 left-0">
                 <defs>
-                  <linearGradient id="gradientFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor={sessionState.riskLevel === 'HIGH' ? '#f43f5e' : '#3b82f6'} stopOpacity="0.3" />
-                    <stop offset="100%" stopColor={sessionState.riskLevel === 'HIGH' ? '#f43f5e' : '#3b82f6'} stopOpacity="0.0" />
+                  <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={sessionState.score < 50 ? '#f43f5e' : '#3b82f6'} stopOpacity="0.3" />
+                    <stop offset="100%" stopColor={sessionState.score < 50 ? '#f43f5e' : '#3b82f6'} stopOpacity="0.0" />
                   </linearGradient>
                 </defs>
-                <path d={fillPath} fill="url(#gradientFill)" />
-                <path 
-                  d={linePath} 
-                  fill="none" 
-                  stroke={sessionState.riskLevel === 'HIGH' ? '#f43f5e' : '#60a5fa'} 
-                  strokeWidth="3"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  vectorEffect="non-scaling-stroke"
-                  className="transition-all duration-300"
-                />
+                <path d={fillPath} fill="url(#g)" />
+                <path d={linePath} fill="none" stroke={sessionState.score < 50 ? '#f43f5e' : '#60a5fa'} strokeWidth="3" vectorEffect="non-scaling-stroke" />
               </svg>
             </div>
           </div>
 
-          {/* Webcam Panel */}
-          <div className="bg-slate-900/50 backdrop-blur-md border border-white/5 p-6 rounded-2xl shadow-xl flex flex-col">
+          <div className="bg-slate-900/50 p-6 rounded-2xl border border-white/5 flex flex-col">
             <div className="flex justify-between items-center mb-4">
-              <h2 className="text-white font-semibold flex items-center gap-2">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
-                Candidate Feed
-              </h2>
-              {isWebcamActive && (
-                <span className="flex items-center gap-1.5 text-xs font-bold text-rose-500 bg-rose-500/10 px-2 py-1 rounded border border-rose-500/20">
-                  <span className="h-1.5 w-1.5 rounded-full bg-rose-500 animate-pulse"></span>
-                  LIVE
-                </span>
-              )}
+              <h2 className="text-white font-semibold">Candidate Feed</h2>
+              <span className={`text-xs px-2 py-1 rounded-md font-bold ${faceStatus.includes('✅') ? 'bg-emerald-500/20 text-emerald-400' : faceStatus.includes('⚠️') ? 'bg-amber-500/20 text-amber-400' : 'bg-rose-500/20 text-rose-400'}`}>
+                {faceStatus}
+              </span>
             </div>
-            
-            <div className="relative aspect-video bg-slate-950 rounded-xl overflow-hidden border border-white/10 shadow-inner group flex-1">
-              {/* Flash Overlay */}
-              {isFlashing && <div className="absolute inset-0 z-50 animate-flash pointer-events-none"></div>}
-              
-              <video 
-                ref={videoRef} 
-                autoPlay 
-                playsInline 
-                muted 
-                className={`w-full h-full object-cover transition-opacity duration-500 ${!isWebcamActive ? 'opacity-0' : 'opacity-100'}`}
-              />
-              
-              {!isWebcamActive && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-500 gap-3">
-                  <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/><line x1="3" y1="3" x2="21" y2="21"/></svg>
-                  <span className="text-sm font-medium">Camera Offline</span>
-                </div>
-              )}
-              
+            <div className="relative aspect-video bg-black rounded-xl overflow-hidden border border-white/10 group flex-1">
+              {isFlashing && <div className="absolute inset-0 z-50 bg-white/80 animate-flash pointer-events-none"></div>}
+              <video ref={videoRef} autoPlay playsInline muted className={`w-full h-full object-cover ${!isWebcamActive && 'hidden'}`} />
               <div className="absolute bottom-4 left-0 right-0 flex justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                <button 
-                  onClick={toggleWebcam}
-                  className={`px-5 py-2 rounded-full text-sm font-bold shadow-lg backdrop-blur-md transition-transform hover:scale-105 active:scale-95 ${
-                    isWebcamActive 
-                      ? 'bg-rose-500/80 text-white border border-rose-400' 
-                      : 'bg-blue-600 text-white border border-blue-500 shadow-blue-500/25'
-                  }`}
-                >
+                <button onClick={toggleWebcam} className="px-5 py-2 bg-blue-600 text-white rounded-full text-sm font-bold shadow-lg">
                   {isWebcamActive ? 'Stop Feed' : 'Start Camera'}
                 </button>
               </div>
@@ -300,54 +234,138 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* BOTTOM SECTION: Event Log */}
-        <div className="bg-slate-900/50 backdrop-blur-md border border-white/5 p-6 rounded-2xl shadow-xl flex flex-col max-h-[400px]">
+        <div className="bg-slate-900/50 p-6 rounded-2xl border border-white/5 flex flex-col h-[400px]">
           <div className="flex justify-between items-center mb-6 pb-4 border-b border-white/5">
-            <h2 className="text-white font-semibold flex items-center gap-2">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-              Activity Log
-            </h2>
-            <div className="flex gap-2 text-xs">
-              <span className="bg-rose-500/20 text-rose-400 px-3 py-1.5 rounded-full border border-rose-500/20 font-medium tracking-wide">
-                {sessionState.events.length} Infractions
-              </span>
-            </div>
+            <h2 className="text-white font-semibold">Activity & Evidence Log</h2>
+            <span className="bg-rose-500/20 text-rose-400 px-3 py-1.5 rounded-full text-xs font-medium">{sessionState.events.length} Infractions</span>
           </div>
-          
           <div className="flex-1 overflow-y-auto pr-2 space-y-3 custom-scrollbar">
-            {sessionState.events.length === 0 ? (
-              <div className="flex flex-col items-center justify-center h-32 text-slate-500 gap-2">
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-                <p>Clean session. No suspicious activity detected.</p>
-              </div>
-            ) : (
-              sessionState.events.map((ev, i) => (
-                <div 
-                  key={ev.id} 
-                  className="animate-slide-in flex justify-between items-center p-4 bg-slate-800/50 hover:bg-slate-800 border border-white/5 rounded-xl transition-colors"
-                >
-                  <div className="flex items-center gap-4">
-                    <div className="w-10 h-10 rounded-full bg-slate-900 border border-white/5 flex items-center justify-center text-lg shadow-inner">
-                      {getEventIcon(ev.type)}
-                    </div>
-                    <div>
-                      <span className="block font-semibold text-slate-200">{ev.type}</span>
-                      <span className="block text-xs text-rose-400 font-medium mt-0.5">Score Penalty Applied</span>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 bg-slate-950 px-3 py-1.5 rounded-md border border-white/5">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-slate-500"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                    <span className="text-slate-300 font-mono text-sm tracking-wide">
-                      {ev.time}
-                    </span>
+            {sessionState.events.map(ev => (
+              <div key={ev.id} className="bg-slate-800/40 border border-white/5 p-4 rounded-xl flex items-center justify-between">
+                <div>
+                  <div className="flex items-center gap-3">
+                    <span className={ev.severity === 'HIGH' ? 'text-rose-400 font-bold' : 'text-amber-400 font-bold'}>{ev.type.replace(/_/g, ' ')}</span>
+                    <span className="text-xs bg-slate-950 px-2 py-1 rounded text-slate-400 font-mono border border-white/5">Time: {ev.time}</span>
                   </div>
                 </div>
-              ))
-            )}
+                {ev.snapshot && (
+                  <button onClick={() => setSelectedSnapshot(ev.snapshot)} className="bg-blue-600/20 hover:bg-blue-600/40 text-blue-300 border border-blue-500/30 px-4 py-1.5 rounded-md text-xs font-bold transition-colors">
+                    📸 View Snapshot
+                  </button>
+                )}
+              </div>
+            ))}
           </div>
         </div>
-        
       </div>
+
+      {selectedSnapshot && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[200] flex items-center justify-center p-4" onClick={() => setSelectedSnapshot(null)}>
+          <div className="bg-slate-900 p-6 rounded-2xl border border-white/10 max-w-2xl w-full shadow-2xl" onClick={e => e.stopPropagation()}>
+            <div className="flex justify-between items-center mb-4">
+              <h3 className="font-bold text-xl text-white">Infraction Evidence</h3>
+              <button onClick={() => setSelectedSnapshot(null)} className="text-slate-400 hover:text-white h-8 w-8 rounded-full flex items-center justify-center bg-slate-800">✕</button>
+            </div>
+            <img src={selectedSnapshot} alt="Evidence" className="w-full rounded-xl border border-white/5 bg-black" />
+          </div>
+        </div>
+      )}
+
+{showReport && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-[200] flex items-center justify-center p-4">
+          <div className="bg-slate-900 p-8 rounded-3xl border border-white/10 max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-2xl">
+            <div className="text-center border-b border-white/10 pb-6 mb-8">
+              <h2 className="text-3xl font-bold bg-gradient-to-r from-blue-400 to-emerald-400 bg-clip-text text-transparent">📊 Session Integrity Report</h2>
+              <div className={`mt-4 inline-block px-6 py-2 rounded-full text-lg font-bold tracking-widest border-2 ${
+                sessionState.score < 50 ? 'bg-rose-500/20 text-rose-400 border-rose-500/50' :
+                sessionState.score < 80 ? 'bg-amber-500/20 text-amber-400 border-amber-500/50' :
+                'bg-emerald-500/20 text-emerald-400 border-emerald-500/50'
+              }`}>
+                FINAL VERDICT: {sessionState.score < 50 ? '🚨 HIGH RISK - FAIL' : sessionState.score < 80 ? '⚠️ MEDIUM RISK - REVIEW' : '✅ LOW RISK - PASS'}
+              </div>
+            </div>
+            
+            <div className="space-y-6 mb-8">
+              {/* Score Breakdown */}
+              <div className="grid grid-cols-2 gap-6">
+                <div className="bg-slate-800/50 p-6 rounded-2xl border border-white/10">
+                  <h3 className="text-emerald-400 font-bold text-lg mb-2">🎯 Final Score</h3>
+                  <div className={`text-4xl font-black ${sessionState.score < 50 ? 'text-rose-500' : sessionState.score < 80 ? 'text-amber-500' : 'text-emerald-500'}`}>
+                    {sessionState.score}/100
+                  </div>
+                </div>
+                <div className="bg-slate-800/50 p-6 rounded-2xl border border-white/10">
+                  <h3 className="text-rose-400 font-bold text-lg mb-2">📈 Cheating Probability</h3>
+                  <div className={`text-4xl font-black text-blue-400`}>
+                    {sessionState.cheatProbability}%
+                  </div>
+                </div>
+              </div>
+              
+              {/* Violations Summary */}
+              <div className="bg-slate-800/50 p-6 rounded-2xl border border-rose-500/30">
+                <h3 className="text-rose-400 font-bold text-xl mb-4 flex items-center gap-2">🚨 Infractions Summary ({sessionState.events.length})</h3>
+                {sessionState.events.length === 0 ? (
+                  <p className="text-emerald-400 text-center py-8 text-lg">✅ No violations detected!</p>
+                ) : (
+                  <div className="space-y-3 max-h-48 overflow-y-auto pr-2 custom-scrollbar">
+                    {sessionState.events.slice(0, 8).map(ev => (
+                      <div key={ev.id} className="flex items-center justify-between p-3 bg-slate-900/50 rounded-lg">
+                        <div className="flex items-center gap-3">
+                          <span className={`px-3 py-1 rounded-full text-xs font-bold ${
+                            ev.severity === 'HIGH' ? 'bg-rose-500/30 text-rose-300' : 'bg-amber-500/30 text-amber-300'
+                          }`}>
+                            {ev.type.replace(/_/g, ' ')}
+                          </span>
+                          <span className="text-sm text-slate-400 font-mono">{ev.time}</span>
+                          {ev.count && <span className="text-xs bg-slate-700 px-2 py-1 rounded">x{ev.count}</span>}
+                        </div>
+                        {ev.snapshot && <span className="text-blue-400 text-xs">📸 Snapshot</span>}
+                      </div>
+                    ))}
+                    {sessionState.events.length > 8 && (
+                      <p className="text-center text-slate-500 text-sm pt-2">+{sessionState.events.length - 8} more...</p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+            
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8 text-sm">
+              <div className="bg-slate-800/50 p-4 rounded-xl border border-white/10">
+                <h4 className="font-bold text-slate-300 mb-3">📋 Detection Systems Active:</h4>
+                <ul className="space-y-1 text-slate-400">
+                  <li>✅ Tab Switching Monitor</li>
+                  <li>✅ 15s Inactivity Detection</li>
+                  <li>✅ MediaPipe Face Detection (Multi-person)</li>
+                  <li>✅ Camera Coverage Detection</li>
+                  <li>✅ Gaze Tracking</li>
+                </ul>
+              </div>
+              <div className="bg-slate-800/50 p-4 rounded-xl border border-white/10">
+                <h4 className="font-bold text-slate-300 mb-3">⏱️ Session Duration:</h4>
+                <div className="text-2xl font-mono text-emerald-400 mb-4">{formatTime(sessionState.elapsed)}</div>
+                <p className="text-xs text-slate-500">5s cooldown prevents event spam</p>
+              </div>
+            </div>
+            
+            <div className="flex gap-3 pt-4 border-t border-white/10">
+              <button onClick={() => setShowReport(false)} className="flex-1 bg-slate-700 hover:bg-slate-600 text-slate-300 font-bold py-3 px-6 rounded-xl transition-colors border border-slate-600">
+                Close Report
+              </button>
+              <button onClick={() => {
+                // Generate summary for copy/export
+                const summary = `AI Proctor Report\nScore: ${sessionState.score}/100\nViolations: ${sessionState.events.length}\nVerdict: ${sessionState.score < 50 ? 'HIGH RISK' : sessionState.score < 80 ? 'MEDIUM RISK' : 'LOW RISK'}\n\n`;
+                navigator.clipboard.writeText(summary + sessionState.events.slice(0,10).map(e => `${e.time}: ${e.type}`).join('\n'));
+                alert('Report summary copied to clipboard!');
+                setShowReport(false);
+              }} className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 px-6 rounded-xl transition-colors shadow-lg">
+                📋 Copy Summary
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
